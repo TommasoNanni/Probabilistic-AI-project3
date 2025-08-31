@@ -1,0 +1,259 @@
+"""Solution."""
+import numpy as np
+from numpy.random import randn
+from scipy.optimize import fmin_l_bfgs_b
+import sklearn
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF
+from sklearn.gaussian_process.kernels import Matern
+from sklearn.gaussian_process.kernels import DotProduct
+from sklearn.gaussian_process.kernels import ConstantKernel
+from sklearn.gaussian_process.kernels import WhiteKernel
+from scipy.stats import norm
+
+# global variables
+DOMAIN = np.array([[0, 10]])  # restrict \theta in [0, 10]
+SAFETY_THRESHOLD = 4  # threshold, upper bound of SA
+
+
+# TODO: implement a self-contained solution in the BOAlgorithm class.
+# NOTE: main() is not called by the checker.
+class BOAlgorithm():
+    def __init__(self):
+        """Initializes the algorithm with a parameter configuration."""
+        # TODO: Define all relevant class members for your BO algorithm here.
+        self.sigma_f = 0.15
+        self.sigma_v = 0.0001
+        self.nu_f = 2.5
+        self.sigma_RBF_f= 0.5
+        self.prior_mean_v = 4
+        self.sigma_RBF_v= np.sqrt(2)
+        self.max_SA = 4
+        
+        self.beta = 2.60
+        self.mul = 3.5
+        self.max_f = -np.inf
+        
+        matern_kernel_f = Matern(length_scale = 0.5, nu = 2.5)
+        rbf_kernel_f = RBF(length_scale = 1.0)
+        self.kernel_f = matern_kernel_f #+ WhiteKernel(self.sigma_f**2)
+        
+        linear_kernel_v = DotProduct()
+        matern_kernel_v = Matern(length_scale=0.5, nu=2.5)
+        rbf_kernel_v = RBF(length_scale=1.0)
+        self.kernel_v = ConstantKernel(constant_value=4) + linear_kernel_v + matern_kernel_v #+ WhiteKernel(self.sigma_v**2)
+        
+        self.f = GaussianProcessRegressor(self.kernel_f, alpha=(self.sigma_f)**2)
+        self.v = GaussianProcessRegressor(self.kernel_v, alpha=(self.sigma_v)**2)
+        self.x_list = []
+        self.f_list = []
+        self.v_list = []
+        pass
+
+
+    def recommend_next(self):
+        """
+        Recommend the next input to sample.
+
+        Returns
+        -------
+        recommendation: float
+            the next point to evaluate
+        """
+        # TODO: Implement the function which recommends the next point to query
+        # using functions f and v.
+        # In implementing this function, you may use
+        # optimize_acquisition_function() defined below.
+        x_recc = self.optimize_acquisition_function()
+        return np.array([[x_recc]])
+        
+
+    def optimize_acquisition_function(self):
+        """Optimizes the acquisition function defined below (DO NOT MODIFY).
+
+        Returns
+        -------
+        x_opt: float
+            the point that maximizes the acquisition function, where
+            x_opt in range of DOMAIN
+        """
+
+        def objective(x):
+            return -self.acquisition_function(x)
+
+        f_values = []
+        x_values = []
+
+        # Restarts the optimization 20 times and pick the best solution
+        for _ in range(20):
+            x0 = DOMAIN[:, 0] + (DOMAIN[:, 1] - DOMAIN[:, 0]) * \
+                 np.random.rand(DOMAIN.shape[0])
+            result = fmin_l_bfgs_b(objective, x0=x0, bounds=DOMAIN,
+                                   approx_grad=True)
+            x_values.append(np.clip(result[0], *DOMAIN[0]))
+            f_values.append(-result[1])
+
+        ind = np.argmax(f_values)
+        x_opt = x_values[ind].item()
+
+        return x_opt
+
+    def acquisition_function(self, x: np.ndarray):
+        """Compute the acquisition function for x.
+
+        Parameters
+        ----------
+        x: np.ndarray
+            x in domain of f, has shape (N, 1)
+
+        Returns
+        ------
+        af_value: np.ndarray
+            shape (N, 1)
+            Value of the acquisition function at x
+        """
+        x = np.atleast_2d(x)
+        
+        mi_f, sigma_f = self.f.predict(x, return_std=True)
+        mi_v, sigma_v = self.v.predict(x, return_std=True)
+        constr = mi_v + self.beta*sigma_v
+        # return mi_f + self.beta*sigma_f - self.mul*max(constr - SAFETY_THRESHOLD*0.975, 0)
+        return norm.cdf((mi_f - self.max_f)/sigma_f) - self.mul*max(constr-SAFETY_THRESHOLD, 0)
+        
+        
+
+    def add_observation(self, x: float, f: float, v: float):
+        """
+        Add data points to the model.
+
+        Parameters
+        ----------
+        x: float
+            structural features
+        f: float
+            logP obj func
+        v: float
+            SA constraint func
+        """
+        # TODO: Add the observed data {x, f, v} to your model.
+        x = np.array(x).reshape(1, -1)
+        self.x_list.append(x)
+        self.f_list.append(f)
+        self.max_f = max(f, self.max_f)
+        self.v_list.append(v)
+        x_array = np.concatenate(self.x_list, axis=0)
+        f_array = np.array(self.f_list)
+        v_array = np.array(self.v_list)
+        
+        if len(self.f_list) != 0:
+            self.f.fit(x_array, f_array)
+            self.v.fit(x_array, v_array)
+        else:
+            self.f = GaussianProcessRegressor(self.kernel_f, alpha=(self.sigma_f)**2)
+            self.v = GaussianProcessRegressor(self.kernel_v, alpha=(self.sigma_v)**2)
+        pass
+
+    def get_optimal_solution(self):
+        """
+        Return x_opt that is believed to be the maximizer of f.
+
+        Returns
+        -------
+        solution: float
+            the optimal solution of the problem
+        """
+        max_x = [];
+        max_f = -np.inf
+        for idx,val in enumerate(self.x_list):
+            if self.v_list[idx] < SAFETY_THRESHOLD:
+                if self.f_list[idx] > max_f:
+                    max_f = self.f_list[idx]
+                    max_x = val
+        return max_x
+                
+
+    def plot(self, plot_recommendation: bool = True):
+        """Plot objective and constraint posterior for debugging (OPTIONAL).
+
+        Parameters
+        ----------
+        plot_recommendation: bool
+            Plots the recommended point if True.
+        """
+        pass
+
+
+# ---
+# TOY PROBLEM. To check your code works as expected (ignored by checker).
+# ---
+
+def check_in_domain(x: float):
+    """Validate input"""
+    x = np.atleast_2d(x)
+    return np.all(x >= DOMAIN[None, :, 0]) and np.all(x <= DOMAIN[None, :, 1])
+
+
+def f(x: float):
+    """Dummy logP objective"""
+    mid_point = DOMAIN[:, 0] + 0.5 * (DOMAIN[:, 1] - DOMAIN[:, 0])
+    return - np.linalg.norm(x - mid_point, 2)
+
+
+def v(x: float):
+    """Dummy SA"""
+    return 2.0
+
+
+def get_initial_safe_point():
+    """Return initial safe point"""
+    x_domain = np.linspace(*DOMAIN[0], 4000)[:, None]
+    c_val = np.vectorize(v)(x_domain)
+    x_valid = x_domain[c_val < SAFETY_THRESHOLD]
+    np.random.seed(0)
+    np.random.shuffle(x_valid)
+    x_init = x_valid[0]
+
+    return x_init
+
+
+def main():
+    """FOR ILLUSTRATION / TESTING ONLY (NOT CALLED BY CHECKER)."""
+    # Init problem
+    agent = BOAlgorithm()
+
+    # Add initial safe point
+    x_init = get_initial_safe_point()
+    obj_val = f(x_init)
+    cost_val = v(x_init)
+    agent.add_observation(x_init, obj_val, cost_val)
+
+    # Loop until budget is exhausted
+    for j in range(20):
+        # Get next recommendation
+        x = agent.recommend_next()
+
+        # Check for valid shape
+        assert x.shape == (1, DOMAIN.shape[0]), \
+            f"The function recommend_next must return a numpy array of " \
+            f"shape (1, {DOMAIN.shape[0]})"
+
+        # Obtain objective and constraint observation
+        obj_val = f(x) + randn()
+        cost_val = v(x) + randn()
+        agent.add_observation(x, obj_val, cost_val)
+
+    # Validate solution
+    solution = agent.get_optimal_solution()
+    assert check_in_domain(solution), \
+        f'The function get_optimal_solution must return a point within the' \
+        f'DOMAIN, {solution} returned instead'
+
+    # Compute regret
+    regret = (0 - f(solution))
+
+    print(f'Optimal value: 0\nProposed solution {solution}\nSolution value '
+          f'{f(solution)}\nRegret {regret}\nUnsafe-evals TODO\n')
+
+
+if __name__ == "__main__":
+    main()
